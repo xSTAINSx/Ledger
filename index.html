@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Ledger" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="theme-color" content="#0A0C10" />
+<title>Ledger</title>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; background: #0A0C10; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useMemo } = React;
+
+// ---------- local persistent storage (replaces Claude's window.storage with localStorage) ----------
+window.storage = {
+  get: (key) => new Promise((resolve) => {
+    try {
+      const v = localStorage.getItem("ledger:" + key);
+      resolve(v === null ? null : { key, value: v });
+    } catch {
+      resolve(null);
+    }
+  }),
+  set: (key, value) => new Promise((resolve) => {
+    try {
+      localStorage.setItem("ledger:" + key, value);
+      resolve({ key, value });
+    } catch {
+      resolve(null);
+    }
+  }),
+};
+
+// ---------- lightweight inline icon set (replaces lucide-react) ----------
+function Icon({ children, size = 18, color = "currentColor", style }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={style}>
+      {children}
+    </svg>
+  );
+}
+const Plus = (p) => <Icon {...p}><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></Icon>;
+const X = (p) => <Icon {...p}><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></Icon>;
+const ChevronDown = (p) => <Icon {...p}><polyline points="6 9 12 15 18 9" /></Icon>;
+const Trash2 = (p) => <Icon {...p}><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /><line x1="10" y1="11" x2="10" y2="17" /><line x1="14" y1="11" x2="14" y2="17" /></Icon>;
+const TrendingUp = (p) => <Icon {...p}><polyline points="23 6 13.5 15.5 8.5 10.5 1 18" /><polyline points="17 6 23 6 23 12" /></Icon>;
+const TrendingDown = (p) => <Icon {...p}><polyline points="23 18 13.5 8.5 8.5 13.5 1 6" /><polyline points="17 18 23 18 23 12" /></Icon>;
+const Wallet = (p) => <Icon {...p}><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4" /><path d="M3 5v14a2 2 0 0 0 2 2h16v-5" /><path d="M18 12a2 2 0 0 0 0 4h3v-4z" /></Icon>;
+const PiggyBank = (p) => <Icon {...p}><circle cx="12" cy="12" r="9" /><path d="M9 10c0-1.1 1.3-2 3-2s3 .9 3 2-1.3 1.7-3 2-3 .9-3 2 1.3 2 3 2 3-.9 3-2" /></Icon>;
+
+// ---------- date helpers (all date-only, no timezone drift) ----------
+const toKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const parseKey = (s) => {
+  const [y, m, d] = s.split("-").map(Number);
+  return new Date(y, m - 1, d);
+};
+const addDays = (d, n) => {
+  const r = new Date(d);
+  r.setDate(r.getDate() + n);
+  return r;
+};
+const addMonths = (d, n) => {
+  const r = new Date(d);
+  r.setMonth(r.getMonth() + n);
+  return r;
+};
+const startOfWeek = (d, payday = 5) => {
+  const r = new Date(d);
+  const offset = (r.getDay() - payday + 7) % 7;
+  r.setDate(r.getDate() - offset);
+  r.setHours(0, 0, 0, 0);
+  return r;
+};
+const DAY_LABELS_FULL = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const fmtShort = (d) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+const fmtMoney = (n) => `$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const todayKey = toKey(new Date());
+
+function occurrencesInRange(item, rangeStart, rangeEnd) {
+  const base = parseKey(item.date);
+  const out = [];
+  if (item.frequency === "once") {
+    if (base >= rangeStart && base <= rangeEnd) out.push(base);
+    return out;
+  }
+  let cursor = new Date(base);
+  const step = item.frequency === "weekly" ? (d) => addDays(d, 7) : item.frequency === "biweekly" ? (d) => addDays(d, 14) : (d) => addMonths(d, 1);
+  let guard = 0;
+  while (cursor < rangeStart && guard < 500) {
+    cursor = step(cursor);
+    guard++;
+  }
+  let prev = item.frequency === "monthly" ? addMonths(cursor, -1) : addDays(cursor, item.frequency === "weekly" ? -7 : -14);
+  if (prev >= rangeStart && prev <= rangeEnd && prev >= base) out.push(prev);
+  guard = 0;
+  while (cursor <= rangeEnd && guard < 500) {
+    if (cursor >= rangeStart && cursor >= base) out.push(new Date(cursor));
+    cursor = step(cursor);
+    guard++;
+  }
+  return out;
+}
+
+const FREQ_LABEL = { once: "One-time", weekly: "Weekly", biweekly: "Biweekly", monthly: "Monthly" };
+
+function BudgetLedger() {
+  const [bills, setBills] = useState([]);
+  const [incomes, setIncomes] = useState([]);
+  const [savings, setSavings] = useState([]);
+  const [loaded, setLoaded] = useState(false);
+  const [view, setView] = useState("overview");
+  const [sheet, setSheet] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [payday, setPayday] = useState(5);
+  const [paydaySheetOpen, setPaydaySheetOpen] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const b = await window.storage.get("bills");
+        setBills(b ? JSON.parse(b.value) : []);
+      } catch {
+        setBills([]);
+      }
+      try {
+        const i = await window.storage.get("incomes");
+        setIncomes(i ? JSON.parse(i.value) : []);
+      } catch {
+        setIncomes([]);
+      }
+      try {
+        const s = await window.storage.get("savings");
+        setSavings(s ? JSON.parse(s.value) : []);
+      } catch {
+        setSavings([]);
+      }
+      try {
+        const p = await window.storage.get("payday");
+        if (p) setPayday(JSON.parse(p.value));
+      } catch {}
+      setLoaded(true);
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!loaded) return;
+    window.storage.set("bills", JSON.stringify(bills), false).catch(() => {});
+  }, [bills, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    window.storage.set("incomes", JSON.stringify(incomes), false).catch(() => {});
+  }, [incomes, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    window.storage.set("savings", JSON.stringify(savings), false).catch(() => {});
+  }, [savings, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    window.storage.set("payday", JSON.stringify(payday), false).catch(() => {});
+  }, [payday, loaded]);
+
+  const addBill = (bill) => setBills((prev) => [...prev, { ...bill, id: crypto.randomUUID() }]);
+  const addIncome = (inc) => setIncomes((prev) => [...prev, { ...inc, id: crypto.randomUUID() }]);
+  const addSaving = (s) => setSavings((prev) => [...prev, { ...s, id: crypto.randomUUID() }]);
+  const removeBill = (id) => setBills((prev) => prev.filter((b) => b.id !== id));
+  const removeIncome = (id) => setIncomes((prev) => prev.filter((i) => i.id !== id));
+  const removeSaving = (id) => setSavings((prev) => prev.filter((s) => s.id !== id));
+  const updateBill = (id, data) => setBills((prev) => prev.map((b) => (b.id === id ? { ...data, id } : b)));
+  const updateIncome = (id, data) => setIncomes((prev) => prev.map((i) => (i.id === id ? { ...data, id } : i)));
+  const updateSaving = (id, data) => setSavings((prev) => prev.map((s) => (s.id === id ? { ...data, id } : s)));
+
+  const weeks = useMemo(() => {
+    const base = startOfWeek(new Date(), payday);
+    return Array.from({ length: 8 }).map((_, idx) => {
+      const start = addDays(base, idx * 7);
+      const end = addDays(start, 6);
+      const billLines = [];
+      bills.forEach((b) => {
+        occurrencesInRange(b, start, end).forEach((date) => billLines.push({ ...b, occDate: date, type: "bill" }));
+      });
+      const incomeLines = [];
+      incomes.forEach((i) => {
+        occurrencesInRange(i, start, end).forEach((date) => incomeLines.push({ ...i, occDate: date, type: "income" }));
+      });
+      const savingLines = [];
+      savings.forEach((s) => {
+        occurrencesInRange(s, start, end).forEach((date) => savingLines.push({ ...s, occDate: date, type: "saving" }));
+      });
+      const lines = [...incomeLines, ...billLines, ...savingLines].sort((a, c) => a.occDate - c.occDate);
+      const billTotal = billLines.reduce((s, b) => s + Number(b.amount), 0);
+      const incomeTotal = incomeLines.reduce((s, i) => s + Number(i.amount), 0);
+      const savingTotal = savingLines.reduce((s, i) => s + Number(i.amount), 0);
+      const net = incomeTotal - billTotal - savingTotal;
+      return { start, end, lines, billTotal, incomeTotal, savingTotal, net };
+    });
+  }, [bills, incomes, savings, payday]);
+
+  if (!loaded) {
+    return (
+      <div style={{ background: BG, minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", color: ACCENT, fontFamily: "Inter, sans-serif" }}>
+        Loading…
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ background: BG, minHeight: "100vh", fontFamily: "'Inter', sans-serif", color: TEXT, paddingBottom: 90 }}>
+      <FontImports />
+      <Header />
+
+      {view === "overview" && <Overview weeks={weeks} payday={payday} onOpenPaydaySheet={() => setPaydaySheetOpen(true)} />}
+      {view === "bills" && <ListView title="Bills" items={bills} kind="bill" onRemove={removeBill} onAdd={() => setSheet("bill")} onEdit={(item) => setEditing({ kind: "bill", item })} />}
+      {view === "income" && <ListView title="Income" items={incomes} kind="income" onRemove={removeIncome} onAdd={() => setSheet("income")} onEdit={(item) => setEditing({ kind: "income", item })} />}
+      {view === "savings" && <ListView title="Savings" items={savings} kind="saving" onRemove={removeSaving} onAdd={() => setSheet("saving")} onEdit={(item) => setEditing({ kind: "saving", item })} />}
+
+      <BottomNav view={view} setView={setView} />
+
+      {sheet && (
+        <AddSheet
+          kind={sheet}
+          onClose={() => setSheet(null)}
+          onSubmit={(data) => {
+            if (sheet === "bill") addBill(data);
+            else if (sheet === "income") addIncome(data);
+            else addSaving(data);
+            setSheet(null);
+          }}
+        />
+      )}
+
+      {editing && (
+        <AddSheet
+          kind={editing.kind}
+          initial={editing.item}
+          onClose={() => setEditing(null)}
+          onDelete={() => {
+            if (editing.kind === "bill") removeBill(editing.item.id);
+            else if (editing.kind === "income") removeIncome(editing.item.id);
+            else removeSaving(editing.item.id);
+            setEditing(null);
+          }}
+          onSubmit={(data) => {
+            if (editing.kind === "bill") updateBill(editing.item.id, data);
+            else if (editing.kind === "income") updateIncome(editing.item.id, data);
+            else updateSaving(editing.item.id, data);
+            setEditing(null);
+          }}
+        />
+      )}
+
+      {paydaySheetOpen && (
+        <PaydaySheet
+          payday={payday}
+          onClose={() => setPaydaySheetOpen(false)}
+          onSave={(day) => {
+            setPayday(day);
+            setPaydaySheetOpen(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+const BG = "#0A0C10";
+const SURFACE = "#14171D";
+const SURFACE_2 = "#1A1E27";
+const BORDER = "rgba(255,255,255,0.07)";
+const BORDER_STRONG = "rgba(255,255,255,0.14)";
+const TEXT = "#F1F2F5";
+const TEXT_MUTED = "#8A8F9C";
+const TEXT_FAINT = "#565B68";
+const ACCENT = "#8B7CF6";
+const ACCENT_SOFT = "rgba(139,124,246,0.14)";
+const INCOME = "#34D399";
+const EXPENSE = "#FB7185";
+const SAVINGS = "#2DD4BF";
+
+function FontImports() {
+  return (
+    <style>{`
+      @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+      * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+      body { margin: 0; }
+      .app-shell { height: 100vh; height: 100dvh; }
+      .mono { font-family: 'JetBrains Mono', monospace; }
+      .display { font-family: 'Space Grotesk', sans-serif; }
+      button { font-family: inherit; cursor: pointer; }
+      select { font-family: inherit; }
+      ::-webkit-scrollbar { display: none; }
+    `}</style>
+  );
+}
+
+function Header() {
+  const today = new Date();
+  return (
+    <div style={{ padding: "28px 20px 18px", borderBottom: `1px solid ${BORDER}` }}>
+      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
+        <h1 className="display" style={{ margin: 0, fontSize: 26, fontWeight: 700, color: TEXT, letterSpacing: -0.3 }}>
+          Ledger
+        </h1>
+        <span className="mono" style={{ fontSize: 12, color: ACCENT }}>
+          {today.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}
+        </span>
+      </div>
+      <p style={{ margin: "4px 0 0", fontSize: 13, color: TEXT_MUTED }}>Payday to payday, know what's left.</p>
+    </div>
+  );
+}
+
+function Overview({ weeks, payday, onOpenPaydaySheet }) {
+  return (
+    <div style={{ padding: "18px 20px 0" }}>
+      <button
+        onClick={onOpenPaydaySheet}
+        style={{ width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center", background: SURFACE, border: `1px solid ${BORDER}`, borderRadius: 14, padding: "13px 14px", marginBottom: 18 }}
+      >
+        <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
+          <span style={{ fontSize: 11, fontWeight: 600, color: TEXT_MUTED, textTransform: "uppercase", letterSpacing: 0.5 }}>Pay period</span>
+          <span className="display" style={{ fontSize: 15, fontWeight: 600, color: TEXT, marginTop: 2 }}>
+            {DAY_LABELS_FULL[payday]} to {DAY_LABELS_FULL[payday]}
+          </span>
+        </span>
+        <ChevronDown size={18} color={TEXT_MUTED} />
+      </button>
+
+      {weeks.map((w, idx) => (
+        <div key={idx} style={{ marginBottom: 16 }}>
+          <div
+            style={{
+              background: idx === 0 ? SURFACE_2 : SURFACE,
+              borderRadius: 18,
+              padding: "20px 18px 18px",
+              color: TEXT,
+              position: "relative",
+              overflow: "hidden",
+              boxShadow: idx === 0 ? "0 16px 36px rgba(0,0,0,0.45)" : "0 4px 14px rgba(0,0,0,0.25)",
+              border: idx === 0 ? `1px solid ${BORDER_STRONG}` : `1px solid ${BORDER}`,
+            }}
+          >
+            <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 3, background: `linear-gradient(180deg, ${ACCENT} 0%, ${SAVINGS} 100%)`, opacity: idx === 0 ? 1 : 0.35 }} />
+            <div style={{ paddingLeft: 14, display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 14 }}>
+              <div className="display" style={{ fontSize: 16, fontWeight: 600 }}>
+                {fmtShort(w.start)} – {fmtShort(w.end)}
+              </div>
+              {idx === 0 && (
+                <span className="mono" style={{ fontSize: 10.5, fontWeight: 600, color: ACCENT, letterSpacing: 0.5, textTransform: "uppercase", background: ACCENT_SOFT, padding: "3px 8px", borderRadius: 6 }}>
+                  Current
+                </span>
+              )}
+            </div>
+
+            <div style={{ paddingLeft: 14 }}>
+              {w.lines.length === 0 && <p style={{ fontSize: 13, color: TEXT_FAINT, fontStyle: "italic", margin: "6px 0 14px" }}>Nothing on the books this pay period.</p>}
+              {w.lines.map((item) => {
+                const color = item.type === "income" ? INCOME : item.type === "saving" ? SAVINGS : EXPENSE;
+                const sign = item.type === "income" ? "+" : "–";
+                const label = item.type === "income" ? item.source : item.name;
+                return <Line key={item.id + item.occDate} label={label} date={item.occDate} amount={item.amount} color={color} sign={sign} />;
+              })}
+            </div>
+
+            <div style={{ marginTop: 10, paddingTop: 12, borderTop: `1px solid ${BORDER}`, paddingLeft: 14, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: TEXT_MUTED }}>Left over</span>
+              <span className="mono" style={{ fontSize: 18, fontWeight: 600, color: w.net >= 0 ? INCOME : EXPENSE }}>
+                {w.net >= 0 ? "+" : "–"}
+                {fmtMoney(w.net)}
+              </span>
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Line({ label, date, amount, color, sign }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "7px 0" }}>
+      <div style={{ display: "flex", flexDirection: "column" }}>
+        <span style={{ fontSize: 14.5, fontWeight: 500, color: TEXT }}>{label}</span>
+        <span className="mono" style={{ fontSize: 11, color: TEXT_FAINT }}>{fmtShort(date)}</span>
+      </div>
+      <span className="mono" style={{ fontSize: 14.5, fontWeight: 600, color }}>
+        {sign} {fmtMoney(amount)}
+      </span>
+    </div>
+  );
+}
+
+function ListView({ title, items, kind, onRemove, onAdd, onEdit }) {
+  const sorted = [...items].sort((a, b) => parseKey(a.date) - parseKey(b.date));
+  const color = kind === "bill" ? EXPENSE : kind === "saving" ? SAVINGS : INCOME;
+  return (
+    <div style={{ padding: "18px 20px 0" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+        <h2 className="display" style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>{title}</h2>
+        <button onClick={onAdd} style={{ background: ACCENT, border: "none", borderRadius: 20, padding: "8px 14px", display: "flex", alignItems: "center", gap: 6, color: "#fff", fontWeight: 700, fontSize: 13 }}>
+          <Plus size={15} /> Add
+        </button>
+      </div>
+
+      {sorted.length === 0 && <p style={{ color: TEXT_MUTED, fontSize: 14 }}>Nothing added yet. Tap "Add" to get started.</p>}
+
+      {sorted.map((item) => (
+        <button
+          key={item.id}
+          onClick={() => onEdit(item)}
+          style={{ width: "100%", textAlign: "left", background: SURFACE, borderRadius: 14, padding: "13px 14px", marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", border: `1px solid ${BORDER}` }}
+        >
+          <div>
+            <div style={{ fontSize: 15, fontWeight: 600, color: TEXT }}>{item.name || item.source}</div>
+            <div className="mono" style={{ fontSize: 11.5, color: TEXT_MUTED, marginTop: 2 }}>
+              {fmtShort(parseKey(item.date))} · {FREQ_LABEL[item.frequency]}
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <span className="mono" style={{ fontWeight: 600, color }}>{fmtMoney(item.amount)}</span>
+            <span role="button" onClick={(e) => { e.stopPropagation(); onRemove(item.id); }} style={{ padding: 4, display: "flex" }}>
+              <Trash2 size={16} color={TEXT_FAINT} />
+            </span>
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function BottomNav({ view, setView }) {
+  const items = [
+    { key: "overview", label: "Overview", icon: TrendingUp },
+    { key: "bills", label: "Bills", icon: TrendingDown },
+    { key: "income", label: "Income", icon: Wallet },
+    { key: "savings", label: "Savings", icon: PiggyBank },
+  ];
+  return (
+    <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "rgba(15,17,22,0.92)", backdropFilter: "blur(12px)", borderTop: `1px solid ${BORDER}`, display: "flex", padding: "10px 12px calc(10px + env(safe-area-inset-bottom))" }}>
+      {items.map(({ key, label, icon: IconComp }) => {
+        const active = view === key;
+        return (
+          <button key={key} onClick={() => setView(key)} style={{ flex: 1, background: "transparent", border: "none", display: "flex", flexDirection: "column", alignItems: "center", gap: 4, padding: "6px 0", color: active ? ACCENT : TEXT_MUTED }}>
+            <span style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 34, height: 26, borderRadius: 9, background: active ? ACCENT_SOFT : "transparent" }}>
+              <IconComp size={18} />
+            </span>
+            <span style={{ fontSize: 10.5, fontWeight: 600 }}>{label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function AddSheet({ kind, initial, onClose, onSubmit, onDelete }) {
+  const isBill = kind === "bill";
+  const isSaving = kind === "saving";
+  const isEditing = !!initial;
+  const [name, setName] = useState(initial ? initial.name || initial.source : "");
+  const [amount, setAmount] = useState(initial ? String(initial.amount) : "");
+  const [date, setDate] = useState(initial ? initial.date : todayKey);
+  const [frequency, setFrequency] = useState(initial ? initial.frequency : "monthly");
+
+  const canSubmit = name.trim() && amount && Number(amount) > 0 && date;
+
+  const heading = isEditing ? (isBill ? "Edit bill" : isSaving ? "Edit savings" : "Edit income") : (isBill ? "Add a bill" : isSaving ? "Add to savings" : "Add income");
+  const nameLabel = isBill ? "Bill name" : isSaving ? "Savings goal" : "Income source";
+  const namePlaceholder = isBill ? "e.g. Rent, Electric" : isSaving ? "e.g. Emergency fund, Vacation" : "e.g. Paycheck, Freelance";
+  const dateLabel = isBill ? "Due date" : isSaving ? "Date set aside" : "Date received";
+  const accent = isBill ? EXPENSE : isSaving ? SAVINGS : INCOME;
+  const buttonLabel = isEditing ? "Save changes" : isBill ? "Add bill" : isSaving ? "Add to savings" : "Add income";
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "flex-end", zIndex: 50 }} onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: SURFACE_2, width: "100%", borderRadius: "20px 20px 0 0", padding: "18px 20px calc(24px + env(safe-area-inset-bottom))", color: TEXT, border: `1px solid ${BORDER_STRONG}`, borderBottom: "none" }}>
+        <div style={{ width: 36, height: 4, background: BORDER_STRONG, borderRadius: 2, margin: "0 auto 16px" }} />
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+          <h3 className="display" style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>{heading}</h3>
+          <button onClick={onClose} style={{ background: "transparent", border: "none" }}><X size={20} color={TEXT_MUTED} /></button>
+        </div>
+
+        <Field label={nameLabel}>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={namePlaceholder} style={inputStyle} />
+        </Field>
+        <Field label="Amount">
+          <input value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ""))} placeholder="0.00" inputMode="decimal" style={inputStyle} />
+        </Field>
+        <Field label={dateLabel}>
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={inputStyle} />
+        </Field>
+        <Field label="Repeats">
+          <div style={{ display: "flex", gap: 8 }}>
+            {Object.entries(FREQ_LABEL).map(([key, label]) => (
+              <button key={key} onClick={() => setFrequency(key)} style={{ flex: 1, padding: "9px 0", borderRadius: 9, border: `1px solid ${frequency === key ? ACCENT : BORDER_STRONG}`, background: frequency === key ? ACCENT_SOFT : "transparent", color: frequency === key ? ACCENT : TEXT_MUTED, fontWeight: 600, fontSize: 12 }}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </Field>
+
+        <button
+          disabled={!canSubmit}
+          onClick={() => onSubmit(kind === "income" ? { source: name.trim(), amount: Number(amount), date, frequency } : { name: name.trim(), amount: Number(amount), date, frequency })}
+          style={{ width: "100%", marginTop: 6, padding: "13px 0", borderRadius: 12, border: "none", background: canSubmit ? accent : BORDER_STRONG, color: canSubmit ? "#0A0C10" : TEXT_FAINT, fontWeight: 700, fontSize: 15 }}
+        >
+          {buttonLabel}
+        </button>
+
+        {isEditing && (
+          <button onClick={onDelete} style={{ width: "100%", marginTop: 10, padding: "12px 0", borderRadius: 12, border: `1px solid ${BORDER_STRONG}`, background: "transparent", color: EXPENSE, fontWeight: 600, fontSize: 14 }}>
+            Delete
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PaydaySheet({ payday, onClose, onSave }) {
+  const [selected, setSelected] = useState(payday);
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "flex-end", zIndex: 50 }} onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: SURFACE_2, width: "100%", borderRadius: "20px 20px 0 0", padding: "18px 20px calc(24px + env(safe-area-inset-bottom))", color: TEXT, border: `1px solid ${BORDER_STRONG}`, borderBottom: "none" }}>
+        <div style={{ width: 36, height: 4, background: BORDER_STRONG, borderRadius: 2, margin: "0 auto 16px" }} />
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+          <h3 className="display" style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>Pay period</h3>
+          <button onClick={onClose} style={{ background: "transparent", border: "none" }}><X size={20} color={TEXT_MUTED} /></button>
+        </div>
+        <p style={{ fontSize: 13, color: TEXT_MUTED, margin: "0 0 16px" }}>Choose the day you get paid. Each pay period will run from that day up to the day before your next payday.</p>
+
+        <Field label="Payday">
+          <div style={{ position: "relative" }}>
+            <select value={selected} onChange={(e) => setSelected(Number(e.target.value))} style={{ ...inputStyle, appearance: "none", WebkitAppearance: "none" }}>
+              {DAY_LABELS_FULL.map((label, idx) => (
+                <option key={label} value={idx}>{label}</option>
+              ))}
+            </select>
+            <ChevronDown size={16} color={TEXT_MUTED} style={{ position: "absolute", right: 12, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
+          </div>
+        </Field>
+
+        <button onClick={() => onSave(selected)} style={{ width: "100%", marginTop: 6, padding: "13px 0", borderRadius: 12, border: "none", background: ACCENT, color: "#fff", fontWeight: 700, fontSize: 15 }}>
+          Save
+        </button>
+        <button onClick={onClose} style={{ width: "100%", marginTop: 10, padding: "12px 0", borderRadius: 12, border: `1px solid ${BORDER_STRONG}`, background: "transparent", color: TEXT_MUTED, fontWeight: 600, fontSize: 14 }}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <div style={{ marginBottom: 14 }}>
+      <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: TEXT_MUTED, marginBottom: 6, textTransform: "uppercase", letterSpacing: 0.4 }}>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+const inputStyle = {
+  width: "100%",
+  padding: "11px 12px",
+  borderRadius: 10,
+  border: `1px solid ${BORDER_STRONG}`,
+  background: "#0F1216",
+  fontSize: 15,
+  color: TEXT,
+  fontFamily: "inherit",
+};
+
+ReactDOM.createRoot(document.getElementById("root")).render(<BudgetLedger />);
+</script>
+</body>
+</html>
