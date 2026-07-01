@@ -308,7 +308,7 @@ function FontImports() {
 function Header() {
   const today = new Date();
   return (
-    <div style={{ padding: "28px 20px 18px", borderBottom: `1px solid ${BORDER}` }}>
+    <div style={{ padding: "calc(20px + env(safe-area-inset-top)) 20px 18px", borderBottom: `1px solid ${BORDER}` }}>
       <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
         <h1 className="display" style={{ margin: 0, fontSize: 26, fontWeight: 700, color: TEXT, letterSpacing: -0.3 }}>
           Ledger
